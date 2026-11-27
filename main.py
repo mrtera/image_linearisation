@@ -16,7 +16,8 @@ except ImportError:
     
 
 from HMF import *
-from remapping import *
+# from remapping import *
+from sine_scan_correction_numba import remapping2D, remapping3D
 
 try:
     import rawdata
