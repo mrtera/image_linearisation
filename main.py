@@ -75,6 +75,15 @@ class App:
         rolltrigger_spinbox.grid(row=current_row, column=2)
         current_row += 1
 
+        self.rolly = IntVar(value=0)
+        Label(settings_frame, text='galvo phase adjust (roll every second frame by):').grid(row=current_row, column=1)
+        rolly_spinbox = Spinbox(settings_frame, from_=-100, to=100, width=4, textvariable=self.rolly)
+        rolly_spinbox.set(self.rolly.get())
+        rolly_spinbox.grid(row=current_row, column=2)
+        Button(settings_frame, text='Preview', command=self.preview_galvo_phase).grid(row=current_row, column=3)
+        Button(settings_frame, text='Auto', command=self.auto_phase_y).grid(row=current_row, column=4)
+        current_row += 1
+
         self.do_z_correction = BooleanVar(value=True)
         do_z_correction_checkbox = Checkbutton(settings_frame, text='Z', variable=self.do_z_correction)
         do_z_correction_checkbox.grid(row=current_row, column=0)
@@ -84,6 +93,7 @@ class App:
         rollz_spinbox = Spinbox(settings_frame, from_=-100, to=100, width=4, textvariable=self.rollz)
         rollz_spinbox.set(self.rollz.get())
         rollz_spinbox.grid(row=current_row, column=2)
+        Button(settings_frame, text='Auto', command=self.auto_phase_z).grid(row=current_row, column=4)
         current_row += 1
 
         self.flatten4D = BooleanVar(value=False)   
@@ -122,6 +132,9 @@ class App:
         self.is_single_volume_var = BooleanVar(value=False)
         is_single_volume_checkbox = Checkbutton(settings_frame, text='is single volume', variable=self.is_single_volume_var)
         is_single_volume_checkbox.grid(row=current_row, column=0)
+
+        self.auto_phase_per_file = BooleanVar(value=False)
+        Checkbutton(settings_frame, text='auto phase per file', variable=self.auto_phase_per_file).grid(row=current_row, column=2)
 
         self.verbose = BooleanVar(value=False)
         verbose = Checkbutton(settings_frame, text='verbose', variable=self.verbose)
@@ -329,9 +342,12 @@ class App:
         self.melt = self.remove_snow.get()
         self.snow_threshold = int(self.snow_threshold_spinbox.get())
 
+        manual_y, manual_z = self.rolly.get(), self.rollz.get()
         for self.filename in self.filenames:
             if len(self.filenames)>1 and not self.multifile_ranges.get(): # deactivate ranges for multiple if not marked different and reset per file
                 self.ranges = [] 
+            if self.auto_phase_per_file.get():
+                self.auto_phase_for_file(manual_y, manual_z)
             channels = [0]
             # Multi CH support. A new Tiff is generated for each channel due to memmory limitations. If nothing is selected, CH0 is processed.
             if self.CH2.get() == True:
@@ -348,6 +364,8 @@ class App:
                 if (self.is_single_frame or self.is_single_volume) and self.is_tiff:
                     with tiff.TiffFile(self.filename) as tif:
                         data = tif.asarray()
+                        if self.is_single_volume and self.rolly.get() != 0:
+                            data = self.phase_shift_y(data, self.rolly.get())
                         new_shape = self.create_new_array(data)[0]
                         if self.melt:
                             snow_value = np.amax(data)
@@ -366,10 +384,314 @@ class App:
                 if self.is_ird:
                     self.ird_file.close()
                 self.text_ranges.delete(2.0, END)
+        if self.auto_phase_per_file.get():
+            # restore the manual values in the GUI
+            self.rolly.set(manual_y)
+            self.rollz.set(manual_z)
 
 
     def phase_shift_z(self,data,offset):
             return np.roll(data,offset,axis=0)
+
+    def phase_shift_y(self,frames,offset,first_frame=0):
+        # galvo: roll every second frame (global frame index even) along Y, in place
+        for i in range(frames.shape[0]):
+            if (first_frame + i) % 2 == 0:
+                frames[i] = np.roll(frames[i],offset,axis=0)
+        return frames
+
+    def ird_parity_sums(self, first, n_frames):
+        # sums of even and of odd raw frames in [first, first+n_frames), each processed with
+        # its own scan direction. Verified bit-identical to summing 1x accumulated frames,
+        # and even+odd equals the native accumulation.
+        p = self.provider
+        dec = rawdata.ImageDecoder(p)
+        proc = imaging.ImageGenerator()
+        proc.setAlgorithm(imaging.ImageGenerator.Algorithm_Accumulate)
+        proc.setUndistortion(imaging.ImageGenerator.Undistort__None)
+        proc.setImageDimensions(p.imageWidth(), p.imageHeight(), p.samplesPerPixel(), p.interleaveLines())
+        bidir = (p.scanMode() == rawdata.ScanMode_Bidirectional)
+        stop = min(first+n_frames, p.numRawImages())
+        sums = []
+        for parity in (0, 1):
+            start = first + ((parity - first) % 2)
+            count = len(range(start, stop, 2))
+            if count == 0:
+                sums.append(None)
+                continue
+            proc.setImageAccumulation(count)
+            dec.accumulateImages(start, count, 2)
+            proc.process(dec.bufferData(), bidir and start % 2 == 1)
+            sums.append(np.asarray(proc.getImage(), dtype=np.float64))
+        shape = next(x.shape for x in sums if x is not None)
+        return tuple(x if x is not None else np.zeros(shape) for x in sums)
+
+    ### automatic phase estimation ###
+    @staticmethod
+    def best_roll(moving, fixed, axis, max_shift):
+        # integer roll of 'moving' along axis that maximises the correlation with 'fixed'
+        # remove the profile that is constant along the roll axis: only structure along axis counts
+        m = moving.astype(np.float64); m = m - m.mean(axis=axis, keepdims=True)
+        f = fixed.astype(np.float64); f = f - f.mean(axis=axis, keepdims=True)
+        norm = np.sqrt((m*m).sum()*(f*f).sum())
+        if norm == 0:
+            return 0, 0.0
+        max_shift = int(min(max_shift, moving.shape[axis]//2))
+        corr = [(np.sum(np.roll(m,s,axis=axis)*f)/norm, s) for s in range(-max_shift, max_shift+1)]
+        c, s = max(corr)
+        return s, c
+
+    AUTO_MIN_CORR = 0.5  # below this the estimate is not trusted
+
+    def _first_t(self):
+        return int(self.ranges[0][0]) if getattr(self, 'ranges', []) else 0
+
+    def iter_volumes(self, t0, n_vol):
+        # yields raw volumes [z,y,x] (float64) starting at volume t0
+        if self.is_tiff:
+            with tiff.TiffFile(self.filename) as tif:
+                if self.is_single_volume:
+                    yield tif.asarray().astype(np.float64)
+                    return
+                z_dim = self.tif_shape[-3]
+                for t in range(t0, min(t0+n_vol, self.tif_shape[0])):
+                    yield np.stack([tif.pages[t*z_dim+z].asarray() for z in range(z_dim)]).astype(np.float64)
+        elif self.is_ird:
+            irdata = napari_streamin.arrays.VolumeArray(self.provider)
+            irdata._processor.setUndistortion(imaging.VolumeGenerator.Undistort__None)
+            triggershift = self.rolltrigger.get()
+            for t in range(t0, min(t0+n_vol, irdata.shape[0])):
+                vol = np.asarray(irdata[t,:,:,:], dtype=np.float64)
+                if triggershift != 0:
+                    vol = np.roll(vol, triggershift)
+                yield vol
+            self.ird_file.close()
+
+    def galvo_parity_sums(self, t0, n_vol=10, n_frames=20000):
+        # sums of all even and all odd galvo frames (global frame index)
+        if self.is_ird and (self.is_2D_video or self.is_single_frame):
+            even, odd = self.ird_parity_sums(t0*self.ird_2d_averaging.get(), n_frames)
+            self.ird_file.close()
+            return even, odd
+        if self.is_tiff and self.is_2D_video:
+            with tiff.TiffFile(self.filename) as tif:
+                stop = min(t0+1000, self.tif_shape[0])
+                frames = [(i, tif.pages[i].asarray().astype(np.float64)) for i in range(t0, stop)]
+            even = sum(f for i, f in frames if i % 2 == 0)
+            odd = sum(f for i, f in frames if i % 2 == 1)
+            return even, odd
+        if self.is_3D_video or self.is_single_volume:
+            even = odd = 0
+            for i, vol in enumerate(self.iter_volumes(t0, n_vol)):
+                idx = (t0+i)*vol.shape[0] + np.arange(vol.shape[0])
+                even = even + vol[idx % 2 == 0].sum(axis=0)
+                odd = odd + vol[idx % 2 == 1].sum(axis=0)
+            return even, odd
+        print('Auto galvo phase needs more than one frame')
+        return None, None
+
+    def estimate_phase_y(self):
+        # galvo phase of self.filename; returns (shift, corr) or None
+        self.decide_data_type()
+        even, odd = self.galvo_parity_sums(self._first_t())
+        if even is None:
+            return None
+        return self.best_roll(even, odd, axis=0, max_shift=100)
+
+    def estimate_phase_z(self, offset_y, n_vol=20):
+        # piezo phase of self.filename (after galvo correction offset_y); returns (shift, corr) or None
+        self.decide_data_type()
+        if not self.is_3D_video:
+            if self.is_ird:
+                self.ird_file.close()
+            print('Auto piezo phase needs a 3D video (at least 2 volumes)')
+            return None
+        t0 = self._first_t()
+        even = odd = 0
+        n = 0
+        for i, vol in enumerate(self.iter_volumes(t0, n_vol)):
+            if offset_y != 0:  # galvo correction first, as in processing
+                vol = self.phase_shift_y(vol, offset_y, (t0+i)*vol.shape[0])
+            # projections along X and along Y, side by side: [z, y+x]
+            proj = np.concatenate([vol.sum(axis=2), vol.sum(axis=1)], axis=1)
+            if i % 2 == 0:
+                even = even + proj
+            else:
+                odd = odd + proj
+            n += 1
+        if n < 2:
+            print('Auto piezo phase needs at least 2 volumes')
+            return None
+        return self.best_roll(even, odd, axis=0, max_shift=100)
+
+    def _select_first_file(self):
+        try:
+            self.filename = self.filenames[0]
+            return True
+        except (AttributeError, IndexError):
+            print('Select a file first')
+            return False
+
+    def auto_phase_y(self):
+        if not self._select_first_file():
+            return
+        print('estimating galvo phase ...')
+        res = self.estimate_phase_y()
+        if res is None:
+            return
+        shift, corr = res
+        self.rolly.set(shift)
+        print(f'galvo phase set to {shift} (correlation {corr:.3f})')
+        return shift
+
+    def auto_phase_z(self):
+        if not self._select_first_file():
+            return
+        print('estimating piezo phase ...')
+        res = self.estimate_phase_z(self.rolly.get())
+        if res is None:
+            return
+        shift, corr = res
+        self.rollz.set(shift)
+        print(f'piezo phase set to {shift} (correlation {corr:.3f})')
+        return shift
+
+    def auto_phase_for_file(self, manual_y, manual_z):
+        # per-file estimate for batch processing; falls back to the manual values
+        res = self.estimate_phase_y()
+        y = manual_y
+        if res is not None:
+            shift, corr = res
+            if corr >= self.AUTO_MIN_CORR:
+                y = shift
+            else:
+                print(f'Warning: galvo phase estimate {shift} unreliable (correlation {corr:.3f}), using {manual_y}')
+        z = manual_z
+        if self.is_3D_video:
+            res = self.estimate_phase_z(y)
+            if res is not None:
+                shift, corr = res
+                if corr >= self.AUTO_MIN_CORR:
+                    z = shift
+                else:
+                    print(f'Warning: piezo phase estimate {shift} unreliable (correlation {corr:.3f}), using {manual_z}')
+        self.rolly.set(y)
+        self.rollz.set(z)
+        print(f'auto phase for "{os.path.basename(self.filename)}": galvo {y}, piezo {z}')
+
+    ### galvo phase preview ###
+    def load_preview_stack(self, n_frames=64):
+        # returns raw frames [n,y,x] and global index of first frame
+        try:
+            filename = self.filenames[0]
+        except (AttributeError, IndexError):
+            print('Select a file first')
+            return None, 0
+        self.filename = filename
+        self.decide_data_type()
+        t0 = int(self.ranges[0][0]) if getattr(self, 'ranges', []) else 0
+
+        if self.is_tiff:
+            with tiff.TiffFile(filename) as tif:
+                if self.is_3D_video:
+                    z_dim = self.tif_shape[-3]
+                    stack = np.stack([tif.pages[t0*z_dim+z].asarray() for z in range(z_dim)])
+                    return stack, t0*z_dim
+                if self.is_single_volume:
+                    return tif.asarray(), 0
+                if self.is_2D_video:
+                    stop = min(t0+n_frames, self.tif_shape[0])
+                    return np.stack([tif.pages[i].asarray() for i in range(t0,stop)]), t0
+            print('Preview needs more than one frame')
+            return None, 0
+
+        if self.is_ird:
+            triggershift = self.rolltrigger.get()
+            if self.is_3D_video or self.is_single_volume:
+                irdata = napari_streamin.arrays.VolumeArray(self.provider)
+                irdata._processor.setUndistortion(imaging.VolumeGenerator.Undistort__None)
+                stack = np.asarray(irdata[t0,:,:,:], dtype=np.uint16)
+                first = t0*stack.shape[0]
+            else:
+                # sums of even / odd raw strokes from output frame t0 on (at least 1000 raw frames)
+                start = t0*self.ird_2d_averaging.get()
+                n_raw = max(self.ird_2d_averaging.get(), 1000)
+                stack = np.stack(self.ird_parity_sums(start, n_raw))
+                first = 0  # stack[0] = even frames, stack[1] = odd frames
+            self.ird_file.close()
+            if triggershift != 0:
+                stack = np.roll(stack,triggershift)
+            return stack, first
+        return None, 0
+
+    @staticmethod
+    def to_photoimage(img, size=400, green=None):
+        # contrast stretch + nearest resize, rendered as PGM/PPM (no extra packages)
+        # with green given: magenta = img, green = green
+        def stretch(a):
+            a = a.astype(np.float32)
+            lo, hi = np.percentile(a,0.5), np.percentile(a,99.5)
+            return np.clip((a-lo)/max(hi-lo,1e-6),0,1)*255
+        h, w = img.shape
+        scale = size/max(h,w)
+        nh, nw = max(1,int(round(h*scale))), max(1,int(round(w*scale)))
+        idx = ((np.arange(nh)*h//nh)[:,None], (np.arange(nw)*w//nw)[None,:])
+        a = stretch(img)[idx].astype(np.uint8)
+        if green is None:
+            header = f'P5 {nw} {nh} 255 '.encode()
+            return PhotoImage(data=header+a.tobytes(), format='PPM')
+        g = stretch(green)[idx].astype(np.uint8)
+        rgb = np.stack([a, g, a], axis=-1)
+        header = f'P6 {nw} {nh} 255 '.encode()
+        return PhotoImage(data=header+rgb.tobytes(), format='PPM')
+
+    def preview_galvo_phase(self):
+        stack, first = self.load_preview_stack()
+        if stack is None:
+            return
+        if stack.shape[0] < 2:
+            print('Preview needs more than one frame')
+            return
+
+        win = Toplevel(self.root)
+        win.title('Galvo phase preview  ('+os.path.basename(self.filename)+')')
+        Label(win, text='mean over frames (Y-X)').grid(row=0, column=0)
+        Label(win, text='overlay: even frames (magenta) / odd frames (green)').grid(row=0, column=1)
+        left, right = Label(win), Label(win)
+        left.grid(row=1, column=0, padx=4, pady=4)
+        right.grid(row=1, column=1, padx=4, pady=4)
+
+        offset_var = IntVar(value=self.rolly.get())
+        Label(win, text='galvo phase (roll every second frame by):').grid(row=2, column=0, sticky='e')
+        Spinbox(win, from_=-100, to=100, width=5, textvariable=offset_var).grid(row=2, column=1, sticky='w')
+
+        def update(*args):
+            try:
+                offset = int(offset_var.get())
+            except (TclError, ValueError):
+                return
+            frames = self.phase_shift_y(stack.copy(), offset, first)
+            even = np.arange(first, first+frames.shape[0]) % 2 == 0
+            mean_img = frames.mean(axis=0)
+            win.img_l = self.to_photoimage(mean_img)
+            win.img_r = self.to_photoimage(frames[even].mean(axis=0), green=frames[~even].mean(axis=0))
+            left.configure(image=win.img_l)
+            right.configure(image=win.img_r)
+
+        def apply():
+            self.rolly.set(offset_var.get())
+            print('galvo phase set to '+str(self.rolly.get()))
+
+        def auto():
+            even = np.arange(first, first+stack.shape[0]) % 2 == 0
+            shift, corr = self.best_roll(stack[even].sum(axis=0), stack[~even].sum(axis=0), axis=0, max_shift=100)
+            print(f'galvo phase estimate: {shift} (correlation {corr:.3f})')
+            offset_var.set(shift)
+
+        offset_var.trace_add('write', update)
+        Button(win, text='Auto', command=auto).grid(row=3, column=0, pady=4)
+        Button(win, text='Apply to processing', command=apply).grid(row=3, column=1, pady=4)
+        update()
         
         
     def add_range(self):
@@ -526,8 +848,21 @@ class App:
                         snow_value = np.maximum(snow_value,np.amax(data[index,:,:,:]))
 
             case True:
+                offset_y = self.rolly.get()
+                if offset_y != 0:
+                    # galvo phase must be corrected per raw frame (up/down stroke alternate):
+                    # accumulate even and odd raw frames separately, roll even sum, add
+                    n_avg = self.ird_2d_averaging.get()
+                    print(f'galvo phase correction on raw frames ({n_avg} frames accumulated)')
                 for index in range(t_dim):
-                    data[index] = irdata[sections[index],:,:]
+                    if offset_y != 0:
+                        even, odd = self.ird_parity_sums(int(sections[index])*n_avg, n_avg)
+                        acc = np.roll(even, offset_y, axis=0) + odd
+                        if acc.max() > 65535:
+                            print(f'Warning: frame {index} exceeds uint16 and is clipped')
+                        data[index] = np.clip(acc,0,65535).astype(np.uint16)
+                    else:
+                        data[index] = irdata[sections[index],:,:]
                     if self.melt:
                         snow_value = np.maximum(snow_value,np.amax(data[index,:,:]))
                 data = np.squeeze(data)
@@ -584,6 +919,13 @@ class App:
                     if timepoints % 50 == 0:
                         print('loading '+ str(timepoints) + '/' + str(t_dim) + ' volumes')
         print('Data loaded')
+
+        offset_y = self.rolly.get()
+        if offset_y != 0:
+            #roll every 2nd galvo frame (global frame index)
+            z_planes = data.shape[1]
+            for timestep in range(t_dim):
+                data[timestep] = self.phase_shift_y(data[timestep], offset_y, int(sections[timestep])*z_planes)
 
         offset = self.rollz.get()
         if offset != 0:
@@ -644,6 +986,13 @@ class App:
                     if timepoints % 50 == 0:
                         print('loading '+ str(timepoints) + '/' + str(t_dim) + ' volumes')
         print('Data loaded')
+
+        offset_y = self.rolly.get()
+        if offset_y != 0 and self.is_2D_video and self.is_tiff:
+            #roll every 2nd galvo frame
+            for timestep in range(t_dim):
+                if int(sections[timestep]) % 2 == 0:
+                    data[timestep] = np.roll(data[timestep], offset_y, axis=0)
             
         # melt snow 2D if selected
         if self.melt:
@@ -902,8 +1251,10 @@ class App:
                 else:
                     modstring=modstring+f'_hmf-'
 
-        if self.rollz.get() != 0:
+        if self.rollz.get() != 0 and self.is_3D_video:
             modstring = modstring + f'_rollz_{self.rollz.get()}'
+        if self.rolly.get() != 0:
+            modstring = modstring + f'_rolly_{self.rolly.get()}'
 
         filename_out = self.filename.replace('.ome','').replace('.tif', '_processed.ome.tif').replace('.ird', '_processed.ome.tif')
         if not any(processing):
