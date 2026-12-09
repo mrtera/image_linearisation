@@ -17,7 +17,7 @@ except ImportError:
 
 from HMF import *
 # from remapping import *
-from sine_scan_correction_numba import remapping2D, remapping3D
+from sine_scan_correction import remapping2D, remapping3D
 
 try:
     import rawdata
@@ -393,12 +393,24 @@ class App:
     def phase_shift_z(self,data,offset):
             return np.roll(data,offset,axis=0)
 
-    def phase_shift_y(self,frames,offset,first_frame=0):
-        # galvo: roll every second frame (global frame index even) along Y, in place
-        for i in range(frames.shape[0]):
-            if (first_frame + i) % 2 == 0:
-                frames[i] = np.roll(frames[i],offset,axis=0)
+    def phase_shift_y(self,frames,offset,even=None):
+        # galvo: roll every frame with even raw frame index along Y, in place
+        # even: boolean mask of those frames (default: local index even)
+        if even is None:
+            even = np.arange(frames.shape[0]) % 2 == 0
+        for i in np.flatnonzero(even):
+            frames[i] = np.roll(frames[i],offset,axis=0)
         return frames
+
+    @staticmethod
+    def raw_even_frames(t, z_dim):
+        # mask of the planes of volume t whose raw frame index is even.
+        # The volume reader returns odd volumes reversed in Z (bidirectional piezo),
+        # so plane i of volume t is raw frame t*z_dim+i (t even) or t*z_dim+z_dim-1-i (t odd).
+        planes = np.arange(z_dim)
+        if t % 2 == 1:
+            planes = planes[::-1]
+        return (t*z_dim + planes) % 2 == 0
 
     def ird_parity_sums(self, first, n_frames):
         # sums of even and of odd raw frames in [first, first+n_frames), each processed with
@@ -483,9 +495,9 @@ class App:
         if self.is_3D_video or self.is_single_volume:
             even = odd = 0
             for i, vol in enumerate(self.iter_volumes(t0, n_vol)):
-                idx = (t0+i)*vol.shape[0] + np.arange(vol.shape[0])
-                even = even + vol[idx % 2 == 0].sum(axis=0)
-                odd = odd + vol[idx % 2 == 1].sum(axis=0)
+                mask = self.raw_even_frames(t0+i, vol.shape[0])
+                even = even + vol[mask].sum(axis=0)
+                odd = odd + vol[~mask].sum(axis=0)
             return even, odd
         print('Auto galvo phase needs more than one frame')
         return None, None
@@ -511,7 +523,7 @@ class App:
         n = 0
         for i, vol in enumerate(self.iter_volumes(t0, n_vol)):
             if offset_y != 0:  # galvo correction first, as in processing
-                vol = self.phase_shift_y(vol, offset_y, (t0+i)*vol.shape[0])
+                vol = self.phase_shift_y(vol, offset_y, self.raw_even_frames(t0+i, vol.shape[0]))
             # projections along X and along Y, side by side: [z, y+x]
             proj = np.concatenate([vol.sum(axis=2), vol.sum(axis=1)], axis=1)
             if i % 2 == 0:
@@ -581,7 +593,7 @@ class App:
 
     ### galvo phase preview ###
     def load_preview_stack(self, n_frames=64):
-        # returns raw frames [n,y,x] and global index of first frame
+        # returns raw frames [n,y,x] and mask of frames with even raw frame index
         try:
             filename = self.filenames[0]
         except (AttributeError, IndexError):
@@ -596,12 +608,13 @@ class App:
                 if self.is_3D_video:
                     z_dim = self.tif_shape[-3]
                     stack = np.stack([tif.pages[t0*z_dim+z].asarray() for z in range(z_dim)])
-                    return stack, t0*z_dim
+                    return stack, self.raw_even_frames(t0, z_dim)
                 if self.is_single_volume:
-                    return tif.asarray(), 0
+                    stack = tif.asarray()
+                    return stack, self.raw_even_frames(0, stack.shape[0])
                 if self.is_2D_video:
                     stop = min(t0+n_frames, self.tif_shape[0])
-                    return np.stack([tif.pages[i].asarray() for i in range(t0,stop)]), t0
+                    return np.stack([tif.pages[i].asarray() for i in range(t0,stop)]), np.arange(t0,stop) % 2 == 0
             print('Preview needs more than one frame')
             return None, 0
 
@@ -611,17 +624,17 @@ class App:
                 irdata = napari_streamin.arrays.VolumeArray(self.provider)
                 irdata._processor.setUndistortion(imaging.VolumeGenerator.Undistort__None)
                 stack = np.asarray(irdata[t0,:,:,:], dtype=np.uint16)
-                first = t0*stack.shape[0]
+                even = self.raw_even_frames(t0, stack.shape[0])
             else:
                 # sums of even / odd raw strokes from output frame t0 on (at least 1000 raw frames)
                 start = t0*self.ird_2d_averaging.get()
                 n_raw = max(self.ird_2d_averaging.get(), 1000)
                 stack = np.stack(self.ird_parity_sums(start, n_raw))
-                first = 0  # stack[0] = even frames, stack[1] = odd frames
+                even = np.array([True, False])  # stack[0] = even frames, stack[1] = odd frames
             self.ird_file.close()
             if triggershift != 0:
                 stack = np.roll(stack,triggershift)
-            return stack, first
+            return stack, even
         return None, 0
 
     @staticmethod
@@ -646,7 +659,7 @@ class App:
         return PhotoImage(data=header+rgb.tobytes(), format='PPM')
 
     def preview_galvo_phase(self):
-        stack, first = self.load_preview_stack()
+        stack, even = self.load_preview_stack()
         if stack is None:
             return
         if stack.shape[0] < 2:
@@ -670,8 +683,7 @@ class App:
                 offset = int(offset_var.get())
             except (TclError, ValueError):
                 return
-            frames = self.phase_shift_y(stack.copy(), offset, first)
-            even = np.arange(first, first+frames.shape[0]) % 2 == 0
+            frames = self.phase_shift_y(stack.copy(), offset, even)
             mean_img = frames.mean(axis=0)
             win.img_l = self.to_photoimage(mean_img)
             win.img_r = self.to_photoimage(frames[even].mean(axis=0), green=frames[~even].mean(axis=0))
@@ -683,7 +695,6 @@ class App:
             print('galvo phase set to '+str(self.rolly.get()))
 
         def auto():
-            even = np.arange(first, first+stack.shape[0]) % 2 == 0
             shift, corr = self.best_roll(stack[even].sum(axis=0), stack[~even].sum(axis=0), axis=0, max_shift=100)
             print(f'galvo phase estimate: {shift} (correlation {corr:.3f})')
             offset_var.set(shift)
@@ -925,7 +936,7 @@ class App:
             #roll every 2nd galvo frame (global frame index)
             z_planes = data.shape[1]
             for timestep in range(t_dim):
-                data[timestep] = self.phase_shift_y(data[timestep], offset_y, int(sections[timestep])*z_planes)
+                data[timestep] = self.phase_shift_y(data[timestep], offset_y, self.raw_even_frames(int(sections[timestep]), z_planes))
 
         offset = self.rollz.get()
         if offset != 0:
@@ -1162,14 +1173,12 @@ class App:
 
         metadata = {
             'axes': self.get_axes(),
-            'unit': 'µm',
             'TimeIncrement': time_increment*averaging,
             'TimeIncrementUnit': 's',
             'PhysicalSizeX': px_size_x,
             'PhysicalSizeXUnit': 'µm',
             'PhysicalSizeY': px_size_y,
             'PhysicalSizeYUnit': 'µm',
-            'unit': 'µm',
             'fps': 1/(time_increment*averaging),
         }
         metadata.update(meta3D)
