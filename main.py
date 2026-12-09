@@ -133,7 +133,7 @@ class App:
         is_single_volume_checkbox = Checkbutton(settings_frame, text='is single volume', variable=self.is_single_volume_var)
         is_single_volume_checkbox.grid(row=current_row, column=0)
 
-        self.auto_phase_per_file = BooleanVar(value=False)
+        self.auto_phase_per_file = BooleanVar(value=True)
         Checkbutton(settings_frame, text='auto phase per file', variable=self.auto_phase_per_file).grid(row=current_row, column=2)
 
         self.verbose = BooleanVar(value=False)
@@ -1175,10 +1175,10 @@ class App:
             'axes': self.get_axes(),
             'TimeIncrement': time_increment*averaging,
             'TimeIncrementUnit': 's',
-            'PhysicalSizeX': px_size_x,
-            'PhysicalSizeXUnit': 'µm',
-            'PhysicalSizeY': px_size_y,
-            'PhysicalSizeYUnit': 'µm',
+            # 'PhysicalSizeX': px_size_x,
+            # 'PhysicalSizeXUnit': 'µm',
+            # 'PhysicalSizeY': px_size_y,
+            # 'PhysicalSizeYUnit': 'µm',
             'fps': 1/(time_increment*averaging),
         }
         metadata.update(meta3D)
